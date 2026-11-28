@@ -180,8 +180,8 @@ module.exports = (client) => {
       const collectedLinks = [];
       const collectedFiles = [];
 
-      // 링크: 로컬 피싱 패턴만 (안전 도메인 스킵). 패턴에 안 걸리면 그냥 통과.
-      for (const url of linkScanner.extractUrls(allContent)) {
+      // 링크: 로컬 피싱 패턴만 (안전 도메인 스킵). 패턴에 안 걸리면 그냥 통과. http 없이 적힌 맨 도메인도 본다.
+      for (const url of [...linkScanner.extractUrls(allContent), ...linkScanner.extractBareDomains(allContent)]) {
         if (linkScanner.isSafeDomain(url)) continue;
         const localResult = linkScanner.checkLocalPatterns(url, lang);
         if (localResult) {
