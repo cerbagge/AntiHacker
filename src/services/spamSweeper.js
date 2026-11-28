@@ -1,5 +1,5 @@
 /**
- * 스팸 스윕 — 허니팟(/spamchannel)에 걸린 유저는 도배봇으로 보고,
+ * 스팸 스윕 — 허니팟(/spamhoneypot)에 걸린 유저는 도배봇으로 보고,
  * 그 유저가 "비슷한 시간대"에 올렸거나 "내용이 비슷한" 메시지를 서버 전역에서 함께 삭제한다.
  *
  * 매칭 판정(classify)은 부수효과 없는 순수 함수로 분리해 단위 테스트가 가능하다.
@@ -183,6 +183,7 @@ async function sweepRelatedMessages(anchorMessage, opts) {
 
 module.exports = {
   sweepRelatedMessages,
+  deleteMessages,
   // 단위 테스트/재사용용 순수 함수
   normalize,
   similarity,

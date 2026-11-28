@@ -12,6 +12,7 @@ const imageQueue = require('../services/imageQueue');
 const chatModerator = require('../services/chatModerator');
 const adTextGuard = require('../services/adTextGuard');
 const hashGuard = require('../services/hashGuard');
+const floodGuard = require('../services/floodGuard');
 const logger = require('../utils/logger');
 
 // antihacker+는 완전 로컬: 모든 위협은 S(스팸/사기) 카테고리로 본다 (Gemini 미사용)
@@ -35,7 +36,7 @@ module.exports = (client) => {
     if (message.author.bot) return;
 
     // ── 허니팟(스팸 함정) 채널 ──
-    // `/spamchannel` 로 지정한 채널에 올라온 메시지는 도배 매크로/스팸봇으로 보고 즉시 처리.
+    // `/spamhoneypot` 로 지정한 채널에 올라온 메시지는 도배 매크로/스팸봇으로 보고 즉시 처리.
     // 일반 유저는 이 채널에 글을 쓰지 않으므로(안내), 글이 올라오면 스팸일 확률이 매우 높다.
     if (message.guild) {
       const trapId = guildConfigStore.getSpamChannel(message.guild.id);
@@ -45,6 +46,16 @@ module.exports = (client) => {
         hashGuard.learnDeleted(content, attachments);
         await scamResponder.handleHoneypot(message);
         return;
+      }
+    }
+
+    // ── 도배 가드 (/spamsetting 으로 켠 서버만) ──
+    // 같은/비슷한 글 반복·멘션 쏟아내기 → 삭제 + 제재. 글을 저장·학습하지 않으므로 학습거부 유저도 검사한다.
+    if (message.guild) {
+      try {
+        if (await floodGuard.check(message)) return;
+      } catch (e) {
+        logger.warn('도배 가드 오류', { error: e.message, guild: message.guild.name });
       }
     }
 
