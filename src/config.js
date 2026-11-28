@@ -40,7 +40,7 @@ module.exports = Object.freeze({
   IMAGE_MAX_QUEUE: parseInt(process.env.IMAGE_MAX_QUEUE, 10) || 200,
 
   // ── 스팸 스윕 (허니팟 적발 유저의 연관 메시지 전역 삭제) ──
-  // 허니팟(/spamchannel)에 걸린 유저는 도배봇으로 보고, 그 유저가 비슷한 시간대/내용으로
+  // 허니팟(/spamhoneypot)에 걸린 유저는 도배봇으로 보고, 그 유저가 비슷한 시간대/내용으로
   // 다른 채널에 뿌린 메시지까지 함께 삭제한다. 기본 켬. 끄려면 SPAM_SWEEP_ENABLED=false
   SPAM_SWEEP_ENABLED: process.env.SPAM_SWEEP_ENABLED !== 'false',
   // 시간창(ms): 적발 시각 ±이 값 안에 올라온 같은 유저 메시지를 함께 삭제. 기본 5분.

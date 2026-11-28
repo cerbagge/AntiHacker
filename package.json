@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "nodemon src/index.js",
-    "guilds": "node scripts/list-guilds.js"
+    "guilds": "node scripts/list-guilds.js",
+    "test": "node --test test/*.test.js"
   },
   "keywords": [],
   "author": "",
