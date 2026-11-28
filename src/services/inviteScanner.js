@@ -196,12 +196,15 @@ async function downloadImage(url) {
   }
 }
 
+// 초대 조회가 일시 오류(네트워크·레이트리밋 등)로 실패했음을 나타내는 표식 — 결과를 캐시하지 않는다.
+const LOOKUP_FAILED = Object.freeze({ lookupFailed: true });
+
 async function resolveInvite(client, code) {
   try {
     return await client.fetchInvite(code);
   } catch (e) {
-    // 만료/무효/존재안함 → 해석불가(깨끗 취급)
-    return null;
+    // 10006 Unknown Invite(만료/무효/존재안함)만 확정 → 해석불가(깨끗 취급). 그 외 오류는 판단 보류.
+    return e.code === 10006 ? null : LOOKUP_FAILED;
   }
 }
 
@@ -267,6 +270,7 @@ async function analyzeInvite(client, code, ownGuildId) {
   if (cached !== undefined) return cached;
 
   const invite = await resolveInvite(client, code);
+  if (invite === LOOKUP_FAILED) return null; // 이번엔 통과(fail-open), 캐시하지 않아 다음 메시지에서 다시 조회
   const guild = invite && invite.guild;
   if (!guild || !guild.id) { setCache(code, null); return null; } // 그룹DM/해석실패
   if (ownGuildId && guild.id === ownGuildId) { setCache(code, null); return null; } // 자기 서버 초대
@@ -349,16 +353,15 @@ async function scanMessageInvites(client, text, ownGuildId, lang = DEFAULT_LANG)
 
   // 초대 링크 — 어떤 경우든(멘션 포함) 문구가 아니라 대상 서버를 해석해서 판단.
   // 대상 서버가 성인/스팸이면 차단, 정상/해석불가면 통과.
-  if (codes.length > 0) {
-    for (const code of codes) {
-      const v = await analyzeInvite(client, code, ownGuildId);
-      if (v) {
-        v.reason = buildReason(v, lang);
-        return v;
-      }
+  for (const code of codes) {
+    const v = await analyzeInvite(client, code, ownGuildId);
+    if (v) {
+      v.reason = buildReason(v, lang);
+      return v;
     }
-    return null;
   }
+  // 초대가 모두 정상이어도 같이 적힌 채널 딥링크는 따로 본다 (정상 초대 뒤에 문제 서버 채널 링크를 숨기는 우회 방지).
+  if (channelTargets.length === 0) return null;
 
   // 채널 딥링크 — ① 서버ID로 대상 길드를 해석해 초대와 동일하게 서버 자체로 판단(정확).
   //   봇이 함께 가입한 서버만 해석된다.
@@ -381,7 +384,8 @@ async function scanMessageInvites(client, text, ownGuildId, lang = DEFAULT_LANG)
   if (!content) content = await classifyContentAi(text);
   if (!content) return null;
 
-  return finalizeContentVerdict(content, codes, channelTargets, lang);
+  // 문구 판정은 해석 못 한 채널 딥링크 때문이므로, 같이 적힌 초대(위에서 정상 확인)가 아니라 채널 링크로 표시한다.
+  return finalizeContentVerdict(content, [], channelTargets, lang);
 }
 
 /**

@@ -9,8 +9,8 @@ module.exports = {
     'wallet-connect', 'metamask-verify',
   ],
 
-  // IP 주소 기반 URL (http://123.45.67.89/...)
-  ipAddressUrl: /https?:\/\/\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/,
+  // IP 주소 기반 URL (http://123.45.67.89/...) — 호스트 이름에 맞춘다
+  ipAddressHost: /^\d{1,3}(\.\d{1,3}){3}$/,
 
   // 의심스러운 TLD + 브랜드명 조합
   suspiciousTlds: ['.xyz', '.top', '.click', '.buzz', '.tk', '.ml', '.ga', '.cf', '.gq'],
