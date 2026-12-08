@@ -38,6 +38,8 @@ module.exports = Object.freeze({
   IMAGE_MAX_CONCURRENT: parseInt(process.env.IMAGE_MAX_CONCURRENT, 10) || 6,
   // 대기열 상한. 이걸 넘으면 과부하로 보고 해당 메시지 검사를 건너뜀(fail-open).
   IMAGE_MAX_QUEUE: parseInt(process.env.IMAGE_MAX_QUEUE, 10) || 200,
+  // 수정된 메시지 재검사 간격(ms): 같은 메시지를 계속 고쳐도 재검사는 이 간격에 한 번 (그 사이 수정은 합쳐서 검사)
+  EDIT_RESCAN_INTERVAL_MS: parseInt(process.env.EDIT_RESCAN_INTERVAL_MS, 10) || 5000,
 
   // ── 스팸 스윕 (허니팟 적발 유저의 연관 메시지 전역 삭제) ──
   // 허니팟(/spamchannel)에 걸린 유저는 도배봇으로 보고, 그 유저가 비슷한 시간대/내용으로

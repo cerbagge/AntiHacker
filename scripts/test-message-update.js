@@ -7,21 +7,24 @@ const { EventEmitter } = require('events');
 process.env.SCAM_IMAGE_GUARD_ENABLED = 'true';
 process.env.VIRUS_SCAN_ENABLED = 'false';
 process.env.INVITE_GUARD_ENABLED = 'false';
+process.env.EDIT_RESCAN_INTERVAL_MS = '30';
 
-const calls = { scan: 0, deleted: 0, observe: 0, textJudge: 0, alert: 0 };
+const calls = { scan: 0, deleted: 0, observe: 0, textJudge: 0, alert: 0, honeypot: 0 };
+let trapId = null; // 허니팟 채널 ID
+let adImageImpl = async () => null;
 let scanned = []; // 이미지 검사에 넘어간 첨부 ID
 let scanImpl = async () => ({ autoDelete: true, scanned: [] });
 let textImpl = async () => null;
 let alertImpl = async () => {};
 const stub = (mod, fns) => Object.assign(require(`../src/services/${mod}`), fns);
-stub('guildConfigStore', { getSpamChannel: () => null, getLanguage: () => 'ko', getAdGuard: () => false });
+stub('guildConfigStore', { getSpamChannel: () => trapId, getLanguage: () => 'ko', getAdGuard: () => false });
 stub('optoutStore', { isOptedOut: () => false });
 stub('chatModerator', { observe: () => { calls.observe++; } });
 stub('hashGuard', { checkKnown: async () => null, learnDeleted: () => {} });
 stub('adTextGuard', {
   // opts 가 있으면 이미지 판정(글 판정 아님), 없으면 글 판정
   check: async (message, text, lang, opts) => {
-    if (opts) return null;
+    if (opts) return adImageImpl();
     calls.textJudge++;
     return textImpl(text);
   },
@@ -33,7 +36,10 @@ stub('scamImageScanner', {
     return scanImpl();
   },
 });
-stub('scamResponder', { handleScamDelete: async () => { calls.deleted++; } });
+stub('scamResponder', {
+  handleScamDelete: async () => { calls.deleted++; },
+  handleHoneypot: async () => { calls.honeypot++; },
+});
 stub('responseHandler', { handleResponse: async () => { calls.alert++; return alertImpl(); } });
 
 const client = new EventEmitter();
@@ -61,6 +67,8 @@ const reset = () => {
   scanImpl = async () => ({ autoDelete: true, scanned: [] });
   textImpl = async () => null;
   alertImpl = async () => {};
+  adImageImpl = async () => null;
+  trapId = null;
 };
 const emit = (event, ...args) => Promise.all(client.listeners(event).map((fn) => fn(...args)));
 const expect = (want, label) => {
@@ -165,6 +173,32 @@ const tests = {
     scanImpl = async () => ({ autoDelete: false, suspicious: true, trigger: { dangerPercent: 45, reason: 'scam' }, scanned: [] });
     await emit('messageUpdate', msg({ id: 'img', content: 'ad' }), msg({ id: 'img', content: 'ad', attachments: [image], editedTimestamp: 1 }));
     expect({ scan: 1, alert: 2 }, '새 이미지 의심');
+  },
+  '글 광고 의심을 이미 알렸어도 같은 수정에서 새 이미지가 광고 의심이면 알린다': async () => {
+    textImpl = suspicious(70);
+    await emit('messageCreate', msg({ id: 'adimg', content: 'ad 1' }));
+    scanImpl = clean;
+    adImageImpl = suspicious(50);
+    await emit('messageUpdate', msg({ id: 'adimg', content: 'ad 1' }),
+      msg({ id: 'adimg', content: 'ad 2', attachments: [image], editedTimestamp: 1 }));
+    expect({ alert: 2 }, '글 + 이미지 광고 의심');
+  },
+  '허니팟 채널은 새 글만 함정으로 본다 — 원래 있던 글을 수정해도 삭제·제재하지 않는다': async () => {
+    trapId = 'c1';
+    await emit('messageCreate', msg({ content: 'spam' }));
+    expect({ honeypot: 1 }, '새 글');
+    await emit('messageUpdate', msg({ id: 'notice', partial: true }), msg({ id: 'notice', content: '안내문 수정', editedTimestamp: 1 }));
+    expect({ honeypot: 1, textJudge: 1 }, '수정된 글은 일반 검사만');
+  },
+  '글을 계속 고쳐도 재검사는 간격에 한 번 — 사이에 온 수정은 합치고 마지막 글은 반드시 검사한다': async () => {
+    const seen = [];
+    textImpl = async (text) => { seen.push(text); return null; };
+    const edit = (from, to, at) => emit('messageUpdate', msg({ id: 'rate', content: from }), msg({ id: 'rate', content: to, editedTimestamp: at }));
+    const all = [edit('a', 'b', 1)];
+    await new Promise((r) => setImmediate(r)); // 첫 재검사가 끝나고 쉬는 중
+    all.push(edit('b', 'c', 2), edit('c', 'd', 3), edit('d', 'e', 4));
+    await Promise.all(all);
+    assert.deepStrictEqual(seen, ['b', 'e'], '4번 고쳤지만 판정은 2번, 마지막 글 포함');
   },
   '새 메시지가 partial 이면 받아 와서 검사하고, 그새 지워졌으면 조용히 건너뛴다': async () => {
     const full = msg({ id: 'x', attachments: [image], editedTimestamp: 1 });

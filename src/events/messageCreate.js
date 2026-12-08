@@ -65,7 +65,9 @@ module.exports = (client) => {
     // 일반 유저는 이 채널에 글을 쓰지 않으므로(안내), 글이 올라오면 스팸일 확률이 매우 높다.
     if (message.guild) {
       const trapId = guildConfigStore.getSpamChannel(message.guild.id);
-      if (trapId && message.channel.id === trapId) {
+      // 수정된 글은 함정에 걸린 것으로 보지 않는다 — 이 채널에 원래 있던 글(안내문 등)을 고쳤다고
+      // 삭제·제재하면 안 된다. 수정본은 아래 일반 검사를 받는다.
+      if (!edit && trapId && message.channel.id === trapId) {
         // 삭제 전에 학습(첨부 다운로드)을 먼저 시작 — 삭제된 메시지의 첨부는 곧 내려간다
         const { attachments, content } = collect(message);
         hashGuard.learnDeleted(content, attachments);
@@ -115,7 +117,8 @@ module.exports = (client) => {
       // 대기열까지 가득 차면 과부하로 보고 검사를 건너뛴다(fail-open).
       let scamSuspicious = null;
       let adSuspicious = null; // 광고성 글 가드(이미지·글)의 알림 대상 판정
-      let adFromText = false; // adSuspicious 가 글 판정에서 나왔는지 (이미지 판정이면 false)
+      let adFromText = false; // 글 판정이 adSuspicious 로 뽑혔는지
+      let adFromImage = false; // 이미지에서도 광고 의심이 나왔는지
       let slot = false;
       if (allAttachments.length > 0) {
         slot = await imageQueue.acquire();
@@ -172,7 +175,10 @@ module.exports = (client) => {
               await scamResponder.handleScamDelete(message, adImage, { sanction: adImage.sanction });
               return true;
             }
-            if (adImage) adSuspicious = adImage.trigger;
+            if (adImage) {
+              adSuspicious = adImage.trigger;
+              adFromImage = true;
+            }
           }
         }
       } finally {
@@ -286,7 +292,8 @@ module.exports = (client) => {
       };
       // 글을 고칠 때마다 같은 광고 의심 알림을 또 올리지 않는다 (위험도가 더 높아졌을 때만 다시).
       // 새 이미지·링크·파일에서 나온 의심은 새 위협이므로 언제나 알린다.
-      const onlyAdText = adFromText && !scamSuspicious && collectedLinks.length === 0 && collectedFiles.length === 0;
+      const onlyAdText = adFromText && !adFromImage && !scamSuspicious
+        && collectedLinks.length === 0 && collectedFiles.length === 0;
       if (edit && onlyAdText && (alertedAdText.get(message.id) ?? -1) >= adSuspicious.dangerPercent) return;
 
       await handleResponse(message, overallDangerPercent, overallBreakdown, analysisDetails);
@@ -322,6 +329,9 @@ module.exports = (client) => {
     inflight.set(id, null);
     try {
       while (!(await handleMessage(message, edit))) {
+        // 수정 재검사 뒤에는 잠깐 쉰다. 그 사이 온 수정은 합쳐서 한 번에 검사하므로, 글을 계속 고쳐도
+        // 메시지당 재검사는 이 간격에 한 번이다 (마지막 상태는 반드시 검사한다).
+        if (edit) await new Promise((resolve) => { setTimeout(resolve, config.EDIT_RESCAN_INTERVAL_MS); });
         const next = inflight.get(id);
         if (!next) break;
         ({ message, edit } = next);
