@@ -8,64 +8,160 @@ process.env.SCAM_IMAGE_GUARD_ENABLED = 'true';
 process.env.VIRUS_SCAN_ENABLED = 'false';
 process.env.INVITE_GUARD_ENABLED = 'false';
 
-const calls = { scan: 0, deleted: 0, observe: 0 };
+const calls = { scan: 0, deleted: 0, observe: 0, textJudge: 0, alert: 0 };
+let scanned = []; // 이미지 검사에 넘어간 첨부 ID
+let scanImpl = async () => ({ autoDelete: true, scanned: [] });
+let textImpl = async () => null;
 const stub = (mod, fns) => Object.assign(require(`../src/services/${mod}`), fns);
 stub('guildConfigStore', { getSpamChannel: () => null, getLanguage: () => 'ko', getAdGuard: () => false });
 stub('optoutStore', { isOptedOut: () => false });
 stub('chatModerator', { observe: () => { calls.observe++; } });
 stub('hashGuard', { checkKnown: async () => null, learnDeleted: () => {} });
-stub('adTextGuard', { check: async () => null });
+stub('adTextGuard', {
+  // opts 가 있으면 이미지 판정(글 판정 아님), 없으면 글 판정
+  check: async (message, text, lang, opts) => {
+    if (opts) return null;
+    calls.textJudge++;
+    return textImpl(text);
+  },
+});
 stub('scamImageScanner', {
-  scanMessageImages: async () => { calls.scan++; return { autoDelete: true, scanned: [] }; },
+  scanMessageImages: async (images) => {
+    calls.scan++;
+    scanned.push(...images.map((a) => a.id));
+    return scanImpl();
+  },
 });
 stub('scamResponder', { handleScamDelete: async () => { calls.deleted++; } });
+stub('responseHandler', { handleResponse: async () => { calls.alert++; } });
 
 const client = new EventEmitter();
 require('../src/events/messageCreate')(client);
 
-const image = { id: 'a1', url: 'https://cdn.example/a.png', name: 'a.png', contentType: 'image/png' };
-function msg({ content = '', attachments = [], editedTimestamp = null, partial = false } = {}) {
+const img = (id) => ({ id, url: `https://cdn.example/${id}.png`, name: `${id}.png`, contentType: 'image/png' });
+const image = img('a1');
+let nextId = 0;
+function msg({ id, content = '', attachments = [], editedTimestamp = null, partial = false, fetch } = {}) {
   return {
+    id: id || `m${++nextId}`,
     partial,
     content,
     editedTimestamp,
+    fetch,
     attachments: new Map(attachments.map((a) => [a.id, a])),
     author: { bot: false, id: 'u1', tag: 'user' },
     guild: { id: 'g1', name: 'guild' },
     channel: { id: 'c1' },
   };
 }
-const reset = () => Object.keys(calls).forEach((k) => { calls[k] = 0; });
-const emit = async (event, ...args) => {
-  await Promise.all(client.listeners(event).map((fn) => fn(...args)));
+const reset = () => {
+  Object.keys(calls).forEach((k) => { calls[k] = 0; });
+  scanned = [];
+  scanImpl = async () => ({ autoDelete: true, scanned: [] });
+  textImpl = async () => null;
+};
+const emit = (event, ...args) => Promise.all(client.listeners(event).map((fn) => fn(...args)));
+const expect = (want, label) => {
+  for (const [k, v] of Object.entries(want)) assert.strictEqual(calls[k], v, `${label} — ${k}`);
+};
+const suspicious = (dangerPercent) => async () => ({ trigger: { dangerPercent, reason: 'ad' } });
+const clean = async () => ({ autoDelete: false, scanned: [] });
+
+const tests = {
+  '새 메시지의 이미지는 검사한다 (기존 동작)': async () => {
+    await emit('messageCreate', msg({ attachments: [image] }));
+    expect({ scan: 1, deleted: 1, observe: 1 }, '새 메시지');
+  },
+  '"." 으로 올린 뒤 수정으로 이미지를 붙이면 검사·삭제한다 (이번 우회 수법)': async () => {
+    await emit('messageUpdate', msg({ id: 'x', content: '.' }), msg({ id: 'x', attachments: [image], editedTimestamp: 1 }));
+    expect({ scan: 1, deleted: 1, observe: 0 }, '수정으로 붙인 이미지');
+  },
+  '글·첨부가 그대로인 갱신(링크 미리보기 등)은 다시 검사하지 않는다': async () => {
+    await emit('messageUpdate', msg({ id: 'x', attachments: [image] }), msg({ id: 'x', attachments: [image] }));
+    expect({ scan: 0, deleted: 0, textJudge: 0 }, '내용 그대로');
+  },
+  '캐시에 없던(partial) 옛 메시지가 수정되면 전부 검사한다': async () => {
+    await emit('messageUpdate', msg({ id: 'x', partial: true }), msg({ id: 'x', attachments: [image], editedTimestamp: 1 }));
+    expect({ scan: 1, deleted: 1 }, '캐시에 없던 메시지');
+  },
+  '캐시에 없던 메시지인데 수정된 적이 없으면(미리보기 갱신) 건너뛴다': async () => {
+    await emit('messageUpdate', msg({ id: 'x', partial: true }), msg({ id: 'x', attachments: [image] }));
+    expect({ scan: 0, deleted: 0 }, '수정 아닌 갱신');
+  },
+  '글만 고치면 이미 검사한 이미지는 다시 검사하지 않고 글만 본다': async () => {
+    await emit('messageUpdate', msg({ id: 'x', content: 'a', attachments: [image] }),
+      msg({ id: 'x', content: 'b', attachments: [image], editedTimestamp: 1 }));
+    expect({ scan: 0, textJudge: 1 }, '글만 수정');
+  },
+  '이미지를 더 붙이면 새로 붙은 이미지만 검사하고 그대로인 글은 다시 판정하지 않는다': async () => {
+    scanImpl = clean;
+    await emit('messageUpdate', msg({ id: 'x', content: 'a', attachments: [image] }),
+      msg({ id: 'x', content: 'a', attachments: [image, img('a2')], editedTimestamp: 1 }));
+    expect({ scan: 1, textJudge: 0 }, '첨부 추가');
+    assert.deepStrictEqual(scanned, ['a2'], '새 첨부만 검사');
+  },
+  '첨부를 지우기만 한 수정은 검사하지 않는다': async () => {
+    await emit('messageUpdate', msg({ id: 'x', attachments: [image, img('a2')] }),
+      msg({ id: 'x', attachments: [image], editedTimestamp: 1 }));
+    expect({ scan: 0, deleted: 0 }, '첨부 삭제');
+  },
+  '검사 중인 메시지가 삭제 처리되면 겹쳐 온 수정은 다시 처리하지 않는다 (알림·제재 중복 방지)': async () => {
+    let release;
+    scanImpl = () => new Promise((r) => { release = () => r({ autoDelete: true, scanned: [] }); });
+    const created = emit('messageCreate', msg({ id: 'x', content: 'a', attachments: [image] }));
+    await new Promise((r) => setImmediate(r)); // 생성 쪽 검사가 이미지 검사에서 멈춰 있다
+    const updated = emit('messageUpdate', msg({ id: 'x', content: 'a', attachments: [image] }),
+      msg({ id: 'x', content: 'b', attachments: [image, img('a2')], editedTimestamp: 1 }));
+    release();
+    await Promise.all([created, updated]);
+    expect({ scan: 1, deleted: 1 }, '겹친 검사');
+  },
+  '검사 중에 수정이 여러 번 와도 끝난 뒤 한 번만, 바뀐 것을 합쳐서 다시 검사한다': async () => {
+    let release;
+    scanImpl = () => new Promise((r) => { release = () => r({ autoDelete: false, scanned: [] }); });
+    const m = msg({ id: 'x', content: 'a', attachments: [image] });
+    const created = emit('messageCreate', m);
+    await new Promise((r) => setImmediate(r));
+    scanImpl = clean;
+    // discord.js 처럼 같은 메시지 객체가 제자리에서 갱신된다
+    const old1 = msg({ id: 'x', content: 'a', attachments: [image] });
+    m.attachments.set('a2', img('a2')); m.editedTimestamp = 1;
+    const u1 = emit('messageUpdate', old1, m);
+    const old2 = msg({ id: 'x', content: 'a', attachments: [image, img('a2')] });
+    m.attachments.set('a3', img('a3')); m.editedTimestamp = 2;
+    const u2 = emit('messageUpdate', old2, m);
+    release();
+    await Promise.all([created, u1, u2]);
+    expect({ scan: 2 }, '합쳐서 한 번');
+    assert.deepStrictEqual(scanned, ['a1', 'a2', 'a3'], '생성 때 a1, 재검사 때 a2·a3');
+  },
+  '의심 알림은 수정할 때마다 다시 올리지 않고, 위험도가 높아졌을 때만 다시 올린다': async () => {
+    textImpl = suspicious(70);
+    await emit('messageCreate', msg({ id: 'x', content: 'ad 1' }));
+    await emit('messageUpdate', msg({ id: 'x', content: 'ad 1' }), msg({ id: 'x', content: 'ad 2', editedTimestamp: 1 }));
+    expect({ textJudge: 2, alert: 1 }, '같은 위험도');
+    textImpl = suspicious(80);
+    await emit('messageUpdate', msg({ id: 'x', content: 'ad 2' }), msg({ id: 'x', content: 'ad 3', editedTimestamp: 2 }));
+    expect({ alert: 2 }, '더 높은 위험도');
+  },
+  '새 메시지가 partial 이면 받아 와서 검사하고, 그새 지워졌으면 조용히 건너뛴다': async () => {
+    const full = msg({ id: 'x', attachments: [image], editedTimestamp: 1 });
+    await emit('messageUpdate', msg({ id: 'x', partial: true }), msg({ id: 'x', partial: true, fetch: async () => full }));
+    expect({ scan: 1, deleted: 1 }, 'fetch 성공');
+    reset();
+    await emit('messageUpdate', msg({ id: 'y', partial: true }),
+      msg({ id: 'y', partial: true, fetch: async () => { throw new Error('Unknown Message'); } }));
+    expect({ scan: 0, deleted: 0 }, 'fetch 실패');
+  },
 };
 
 (async () => {
-  // 1) 새 메시지의 이미지는 검사한다 (기존 동작)
-  await emit('messageCreate', msg({ attachments: [image] }));
-  assert.deepStrictEqual(calls, { scan: 1, deleted: 1, observe: 1 }, '새 메시지 검사');
-
-  // 2) "." 으로 올린 뒤 수정으로 이미지를 붙이면 검사·삭제한다 (이번 우회 수법)
-  reset();
-  await emit('messageUpdate', msg({ content: '.' }), msg({ attachments: [image], editedTimestamp: 1 }));
-  assert.deepStrictEqual(calls, { scan: 1, deleted: 1, observe: 0 }, '수정으로 붙인 이미지 검사');
-
-  // 3) 글·첨부가 그대로인 갱신(링크 미리보기 등)은 다시 검사하지 않는다
-  reset();
-  await emit('messageUpdate', msg({ attachments: [image] }), msg({ attachments: [image] }));
-  assert.deepStrictEqual(calls, { scan: 0, deleted: 0, observe: 0 }, '내용 그대로면 건너뜀');
-
-  // 4) 캐시에 없던(partial) 옛 메시지가 수정되면 검사한다
-  reset();
-  await emit('messageUpdate', msg({ partial: true }), msg({ attachments: [image], editedTimestamp: 1 }));
-  assert.deepStrictEqual(calls, { scan: 1, deleted: 1, observe: 0 }, '캐시에 없던 메시지의 수정 검사');
-
-  // 5) 캐시에 없던 메시지인데 수정된 적이 없으면(미리보기 갱신) 건너뛴다
-  reset();
-  await emit('messageUpdate', msg({ partial: true }), msg({ attachments: [image] }));
-  assert.deepStrictEqual(calls, { scan: 0, deleted: 0, observe: 0 }, '수정 아닌 갱신은 건너뜀');
-
-  console.log('OK — 5개 통과');
+  for (const [name, fn] of Object.entries(tests)) {
+    reset();
+    await fn();
+    console.log('PASS', name);
+  }
+  console.log(`OK — ${Object.keys(tests).length}개 통과`);
   process.exit(0); // 서비스 모듈의 파일 감시·타이머가 남아 있어 직접 끝낸다
 })().catch((e) => {
   console.error('FAIL —', e.message);
