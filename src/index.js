@@ -1,4 +1,4 @@
-const { Client, GatewayIntentBits } = require('discord.js');
+const { Client, GatewayIntentBits, Partials } = require('discord.js');
 const config = require('./config');
 const logger = require('./utils/logger');
 const registerReady = require('./events/ready');
@@ -12,6 +12,8 @@ const client = new Client({
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
   ],
+  // 캐시에 없는(재시작 전·오래된) 메시지의 수정도 받아서 검사한다
+  partials: [Partials.Message],
 });
 
 registerGuildGuard(client);
