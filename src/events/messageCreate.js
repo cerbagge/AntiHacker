@@ -30,9 +30,22 @@ function collect(message) {
   return { attachments, content };
 }
 
+/**
+ * 수정 이벤트가 실제로 글·첨부가 바뀐 것인지. 링크 미리보기(embed)만 붙는 갱신은 다시 검사하지 않는다.
+ * 캐시에 없던 메시지(partial)는 이전 내용을 모르므로, 수정된 적이 있으면 검사한다.
+ */
+function isContentEdit(oldMessage, newMessage) {
+  if (oldMessage.partial) return !!newMessage.editedTimestamp;
+  if (oldMessage.content !== newMessage.content) return true;
+  if (oldMessage.attachments.size !== newMessage.attachments.size) return true;
+  for (const id of newMessage.attachments.keys()) if (!oldMessage.attachments.has(id)) return true;
+  return false;
+}
+
 module.exports = (client) => {
-  client.on('messageCreate', async (message) => {
-    if (message.author.bot) return;
+  // edited: 수정된 메시지를 다시 검사하는 경우 (새 줄이 아니므로 채팅 모더레이터 흐름에는 넣지 않는다)
+  const handleMessage = async (message, edited = false) => {
+    if (!message.author || message.author.bot) return;
 
     // ── 허니팟(스팸 함정) 채널 ──
     // `/spamchannel` 로 지정한 채널에 올라온 메시지는 도배 매크로/스팸봇으로 보고 즉시 처리.
@@ -53,7 +66,7 @@ module.exports = (client) => {
 
     // ── 채팅 모더레이터 (실험 기능, experimentalGuilds.json 서버만) ──
     // 최근 6줄 흐름을 Claude 가 판정 → 유해하면 삭제 + 10분 타임아웃. 대기열로 따로 돌아서 아래 검사를 막지 않는다.
-    chatModerator.observe(message);
+    if (!edited) chatModerator.observe(message);
 
     try {
       const { attachments: allAttachments, content: allContent } = collect(message);
@@ -262,6 +275,20 @@ module.exports = (client) => {
         guild: message.guild?.name,
         author: message.author?.tag,
       });
+    }
+  };
+
+  client.on('messageCreate', (message) => handleMessage(message));
+
+  // ── 수정된 메시지 재검사 ──
+  // "." 같은 글로 먼저 올린 뒤 수정으로 이미지·링크를 붙여 검사를 피하는 수법을 막는다.
+  client.on('messageUpdate', async (oldMessage, newMessage) => {
+    try {
+      if (newMessage.partial) newMessage = await newMessage.fetch();
+      if (!isContentEdit(oldMessage, newMessage)) return;
+      await handleMessage(newMessage, true);
+    } catch (error) {
+      logger.error('수정된 메시지 처리 중 오류', { error: error.message });
     }
   });
 };
