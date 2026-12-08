@@ -12,6 +12,7 @@ const calls = { scan: 0, deleted: 0, observe: 0, textJudge: 0, alert: 0 };
 let scanned = []; // 이미지 검사에 넘어간 첨부 ID
 let scanImpl = async () => ({ autoDelete: true, scanned: [] });
 let textImpl = async () => null;
+let alertImpl = async () => {};
 const stub = (mod, fns) => Object.assign(require(`../src/services/${mod}`), fns);
 stub('guildConfigStore', { getSpamChannel: () => null, getLanguage: () => 'ko', getAdGuard: () => false });
 stub('optoutStore', { isOptedOut: () => false });
@@ -33,7 +34,7 @@ stub('scamImageScanner', {
   },
 });
 stub('scamResponder', { handleScamDelete: async () => { calls.deleted++; } });
-stub('responseHandler', { handleResponse: async () => { calls.alert++; } });
+stub('responseHandler', { handleResponse: async () => { calls.alert++; return alertImpl(); } });
 
 const client = new EventEmitter();
 require('../src/events/messageCreate')(client);
@@ -59,6 +60,7 @@ const reset = () => {
   scanned = [];
   scanImpl = async () => ({ autoDelete: true, scanned: [] });
   textImpl = async () => null;
+  alertImpl = async () => {};
 };
 const emit = (event, ...args) => Promise.all(client.listeners(event).map((fn) => fn(...args)));
 const expect = (want, label) => {
@@ -135,14 +137,34 @@ const tests = {
     expect({ scan: 2 }, '합쳐서 한 번');
     assert.deepStrictEqual(scanned, ['a1', 'a2', 'a3'], '생성 때 a1, 재검사 때 a2·a3');
   },
+  '검사 중에 온 수정이 다른 메시지 객체여도(캐시에서 밀려난 경우) 그 최신 객체로 다시 검사한다': async () => {
+    let release;
+    scanImpl = () => new Promise((r) => { release = () => r({ autoDelete: false, scanned: [] }); });
+    const created = emit('messageCreate', msg({ id: 'x', attachments: [image] })); // 이 객체는 갱신되지 않는다
+    await new Promise((r) => setImmediate(r));
+    scanImpl = clean;
+    const updated = emit('messageUpdate', msg({ id: 'x', attachments: [image] }),
+      msg({ id: 'x', attachments: [image, img('a2')], editedTimestamp: 1 }));
+    release();
+    await Promise.all([created, updated]);
+    assert.deepStrictEqual(scanned, ['a1', 'a2'], '낡은 객체가 아니라 최신 객체의 새 첨부를 검사');
+  },
   '의심 알림은 수정할 때마다 다시 올리지 않고, 위험도가 높아졌을 때만 다시 올린다': async () => {
     textImpl = suspicious(70);
-    await emit('messageCreate', msg({ id: 'x', content: 'ad 1' }));
-    await emit('messageUpdate', msg({ id: 'x', content: 'ad 1' }), msg({ id: 'x', content: 'ad 2', editedTimestamp: 1 }));
+    await emit('messageCreate', msg({ id: 'dup', content: 'ad 1' }));
+    await emit('messageUpdate', msg({ id: 'dup', content: 'ad 1' }), msg({ id: 'dup', content: 'ad 2', editedTimestamp: 1 }));
     expect({ textJudge: 2, alert: 1 }, '같은 위험도');
     textImpl = suspicious(80);
-    await emit('messageUpdate', msg({ id: 'x', content: 'ad 2' }), msg({ id: 'x', content: 'ad 3', editedTimestamp: 2 }));
+    await emit('messageUpdate', msg({ id: 'dup', content: 'ad 2' }), msg({ id: 'dup', content: 'ad 3', editedTimestamp: 2 }));
     expect({ alert: 2 }, '더 높은 위험도');
+  },
+  '글 광고 의심을 이미 알렸어도 수정으로 붙인 새 이미지의 의심은 위험도가 낮아도 알린다': async () => {
+    textImpl = suspicious(70);
+    await emit('messageCreate', msg({ id: 'img', content: 'ad' }));
+    expect({ alert: 1 }, '글 광고 의심');
+    scanImpl = async () => ({ autoDelete: false, suspicious: true, trigger: { dangerPercent: 45, reason: 'scam' }, scanned: [] });
+    await emit('messageUpdate', msg({ id: 'img', content: 'ad' }), msg({ id: 'img', content: 'ad', attachments: [image], editedTimestamp: 1 }));
+    expect({ scan: 1, alert: 2 }, '새 이미지 의심');
   },
   '새 메시지가 partial 이면 받아 와서 검사하고, 그새 지워졌으면 조용히 건너뛴다': async () => {
     const full = msg({ id: 'x', attachments: [image], editedTimestamp: 1 });
@@ -152,6 +174,15 @@ const tests = {
     await emit('messageUpdate', msg({ id: 'y', partial: true }),
       msg({ id: 'y', partial: true, fetch: async () => { throw new Error('Unknown Message'); } }));
     expect({ scan: 0, deleted: 0 }, 'fetch 실패');
+  },
+  '알림 전송이 실패하면 알린 것으로 치지 않아 다음 수정에서 다시 알린다': async () => {
+    textImpl = suspicious(70);
+    alertImpl = async () => { throw new Error('send failed'); };
+    // 알림 기록은 메시지 ID 별로 남으므로 다른 테스트와 겹치지 않는 ID 를 쓴다
+    await emit('messageCreate', msg({ id: 'fail', content: 'ad 1' }));
+    alertImpl = async () => {};
+    await emit('messageUpdate', msg({ id: 'fail', content: 'ad 1' }), msg({ id: 'fail', content: 'ad 2', editedTimestamp: 1 }));
+    expect({ alert: 2 }, '실패 뒤 재알림');
   },
 };
 

@@ -53,7 +53,7 @@ function mergeScope(a, b) {
 const ALERTED_MAX = 5000;
 
 module.exports = (client) => {
-  const alertedDanger = new Map(); // messageId -> 의심 알림을 올린 위험도 (수정 재검사의 중복 알림 방지)
+  const alertedAdText = new Map(); // messageId -> 글 광고 의심으로 알린 위험도 (수정 재검사의 중복 알림 방지)
 
   // edit: 수정된 메시지를 다시 검사할 때의 범위(editScope). 새 메시지는 null.
   // 메시지를 삭제 처리했으면 true 를 돌려준다 (대기 중인 재검사를 돌리지 않게).
@@ -115,6 +115,7 @@ module.exports = (client) => {
       // 대기열까지 가득 차면 과부하로 보고 검사를 건너뛴다(fail-open).
       let scamSuspicious = null;
       let adSuspicious = null; // 광고성 글 가드(이미지·글)의 알림 대상 판정
+      let adFromText = false; // adSuspicious 가 글 판정에서 나왔는지 (이미지 판정이면 false)
       let slot = false;
       if (allAttachments.length > 0) {
         slot = await imageQueue.acquire();
@@ -207,6 +208,7 @@ module.exports = (client) => {
         }
         if (adResult && (!adSuspicious || adResult.trigger.dangerPercent > adSuspicious.dangerPercent)) {
           adSuspicious = adResult.trigger;
+          adFromText = true;
         }
       }
 
@@ -282,12 +284,16 @@ module.exports = (client) => {
         files: collectedFiles,
         text: adTextForAlert,
       };
-      // 수정 재검사에서 같은 메시지의 의심 알림을 또 올리지 않는다 (위험도가 더 높아졌을 때만 다시)
-      if (edit && (alertedDanger.get(message.id) ?? -1) >= overallDangerPercent) return;
-      alertedDanger.set(message.id, overallDangerPercent);
-      if (alertedDanger.size > ALERTED_MAX) alertedDanger.delete(alertedDanger.keys().next().value);
+      // 글을 고칠 때마다 같은 광고 의심 알림을 또 올리지 않는다 (위험도가 더 높아졌을 때만 다시).
+      // 새 이미지·링크·파일에서 나온 의심은 새 위협이므로 언제나 알린다.
+      const onlyAdText = adFromText && !scamSuspicious && collectedLinks.length === 0 && collectedFiles.length === 0;
+      if (edit && onlyAdText && (alertedAdText.get(message.id) ?? -1) >= adSuspicious.dangerPercent) return;
 
       await handleResponse(message, overallDangerPercent, overallBreakdown, analysisDetails);
+      if (adFromText) {
+        alertedAdText.set(message.id, Math.max(alertedAdText.get(message.id) ?? -1, adSuspicious.dangerPercent));
+        if (alertedAdText.size > ALERTED_MAX) alertedAdText.delete(alertedAdText.keys().next().value);
+      }
 
       logger.info(`로컬 검사 완료: ${message.author.tag} | 위험도: ${overallDangerPercent}%`, {
         scamSuspicious: !!scamSuspicious,
@@ -306,18 +312,19 @@ module.exports = (client) => {
 
   // 같은 메시지의 검사는 한 번에 하나만 — 검사 중에 수정이 오면 끝난 뒤 한 번만 다시 검사하고,
   // 그 사이 삭제 처리됐으면 건너뛴다 (알림·제재가 두 번 나가지 않게).
-  const inflight = new Map(); // messageId -> 대기 중인 수정 범위 | null
+  const inflight = new Map(); // messageId -> 대기 중인 수정 { message(가장 최근 것), edit(합친 범위) } | null
   const scan = async (message, edit = null) => {
     const { id } = message;
     if (inflight.has(id)) {
-      if (edit) inflight.set(id, mergeScope(inflight.get(id), edit));
+      if (edit) inflight.set(id, { message, edit: mergeScope(inflight.get(id)?.edit, edit) });
       return;
     }
     inflight.set(id, null);
     try {
       while (!(await handleMessage(message, edit))) {
-        edit = inflight.get(id);
-        if (!edit) break;
+        const next = inflight.get(id);
+        if (!next) break;
+        ({ message, edit } = next);
         inflight.set(id, null);
       }
     } finally {
@@ -334,8 +341,10 @@ module.exports = (client) => {
       if (newMessage.partial) {
         try {
           newMessage = await newMessage.fetch();
-        } catch {
-          return; // 그새 지워진 메시지 — 검사할 것이 없다
+        } catch (error) {
+          // 그새 지워진 메시지(10008)는 검사할 것이 없다. 그 밖의 실패는 검사가 빠진 것이므로 남긴다.
+          if (error.code !== 10008) logger.warn('수정된 메시지를 받아 오지 못해 검사 건너뜀', { error: error.message });
+          return;
         }
       }
       const edit = editScope(oldMessage, newMessage);
