@@ -3,10 +3,11 @@
  * 각 모듈은 { data: SlashCommandBuilder, execute(interaction) } 형태.
  */
 module.exports = [
-  require('./spamchannel'),
+  require('./spamHoneypot'),
   require('./logs'),
   require('./language'),
   require('./spamping'),
   require('./spamSanction'),
   require('./adguard'),
+  require('./spamSetting'),
 ];

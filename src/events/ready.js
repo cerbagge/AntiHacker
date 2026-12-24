@@ -50,7 +50,7 @@ module.exports = (client) => {
         : '로컬 스캠 이미지 감지: OFF — 활성화하려면 .env 에 SCAM_IMAGE_GUARD_ENABLED=true (RAM 업그레이드 후 권장)'
     );
 
-    // 슬래시 명령 등록 (/spamchannel, /logs) — 전역 등록
+    // 슬래시 명령 등록 (/spamhoneypot, /logs) — 전역 등록
     try {
       const rest = new REST({ version: '10' }).setToken(config.DISCORD_BOT_TOKEN);
       const body = commandModules.map((c) => c.data.toJSON());

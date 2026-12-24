@@ -71,10 +71,10 @@ function logDeleteFailure(label, del, message) {
 
 /**
  * `/spamsanction` 설정에 따라 작성자를 제재하고 결과를 임베드 필드로 남긴다.
- * type=none/미설정이면 아무 필드도 추가하지 않는다.
+ * type=none/미설정이면 아무 필드도 추가하지 않는다. override 를 주면 그 제재를 쓴다 (도배 가드).
  */
-async function addSanctionField(embed, message, lang) {
-  const result = await sanctionService.applySanction(message);
+async function addSanctionField(embed, message, lang, override) {
+  const result = await sanctionService.applySanction(message, override);
   if (!result) return embed;
 
   let value;
@@ -343,5 +343,5 @@ async function handleNsfwInviteDelete(message, verdict) {
 module.exports = {
   handleScamDelete, handleVirusDelete, handleHoneypot, handleNsfwInviteDelete,
   // 단위 테스트/재사용용
-  tryDeleteMessage, addDeleteFailureNotice,
+  tryDeleteMessage, addDeleteFailureNotice, addSanctionField,
 };

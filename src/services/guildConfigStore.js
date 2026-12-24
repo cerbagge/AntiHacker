@@ -63,6 +63,19 @@ module.exports = {
   // 광고성 글 가드 (/adguard, 기본 꺼짐)
   getAdGuard: (g) => get(g).adGuard === 'on',
   setAdGuard: (g, on) => setField(g, 'adGuard', on ? 'on' : null),
+  // 도배 가드 (/spamsetting, 기본 꺼짐): 삭제 여부(기본 켬) + 제재(기본 timeout, durationMs 0 이면 기본 기간)
+  getFlood: (g) => ({
+    enabled: get(g).floodGuard === 'on',
+    remove: get(g).floodRemove !== 'off',
+    type: get(g).floodSanctionType || 'timeout',
+    durationMs: Number(get(g).floodSanctionMs) || 0,
+  }),
+  setFlood: (g, { enabled, remove, type, durationMs }) => {
+    setField(g, 'floodGuard', enabled ? 'on' : null);
+    setField(g, 'floodRemove', remove ? null : 'off');
+    setField(g, 'floodSanctionType', type === 'timeout' ? null : type);
+    setField(g, 'floodSanctionMs', durationMs || null);
+  },
   // 자동 제재: type(timeout/kick/ban/none) + durationMs(타임아웃 전용)
   getSanction: (g) => ({
     type: get(g).sanctionType || 'none',

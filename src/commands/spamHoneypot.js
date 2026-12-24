@@ -4,7 +4,8 @@ const { tl } = require('../services/i18n');
 
 module.exports = {
   data: new SlashCommandBuilder()
-    .setName('spamchannel')
+    // 슬래시 명령 이름은 소문자만 허용 → spamhoneypot
+    .setName('spamhoneypot')
     .setDescription('Toggle the spam-trap (honeypot) channel. Any message posted there is treated as spam.')
     .addChannelOption((o) =>
       o
