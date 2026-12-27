@@ -15,6 +15,7 @@
  */
 const { createWorker } = require('tesseract.js');
 const Jimp = require('jimp');
+const { isJimpReadable } = require('../utils/imageFormat');
 const sharp = require('sharp');
 const heicDecode = require('heic-decode');
 const jsQR = require('jsqr');
@@ -246,6 +247,7 @@ async function downloadAttachment(url) {
 async function decodeImage(buffer) {
   buffer = await stackFrames(buffer);
   try {
+    if (!isJimpReadable(buffer)) throw new Error('변환 필요');
     return { image: await Jimp.read(buffer), buffer };
   } catch {
     try {
