@@ -131,7 +131,6 @@ test('이미지가 아니거나 받지 않는 형식은 바로 거르고 의심�
   }
   assert.ok(Date.now() - started < 5000);
   assert.strictEqual(isImageAttachment({ name: 'a.svg' }), false);
-  assert.strictEqual(isImageAttachment({ name: 'a.png', contentType: 'image/svg+xml' }), false);
 });
 
 test('AI 판정용 JPEG 는 WebP·AVIF 도 만들고 투명 배경의 밝은 글자를 지우지 않는다', async () => {

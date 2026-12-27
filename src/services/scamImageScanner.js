@@ -236,7 +236,6 @@ const IMAGE_EXTS = new Set([
 ]);
 
 function isImageAttachment(att) {
-  if (att.contentType && att.contentType.startsWith('image/svg')) return false; // 렌더링하지 않는다
   if (att.contentType && att.contentType.startsWith('image/')) return true;
   if (pdfRenderer.isPdfAttachment(att)) return true; // 페이지를 PNG로 렌더링해 이미지처럼 스캔
   const m = /\.([a-z0-9]+)$/i.exec(att.name || '');

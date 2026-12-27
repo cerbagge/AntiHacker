@@ -18,9 +18,10 @@ const logger = require('../utils/logger');
 const execFileP = promisify(execFile);
 
 const MAX_PAGES = 3; // 앞 페이지만 (스캠 유도 문구는 거의 첫 장)
-// 가로를 이 크기에 맞춰 그리고(OCR 이 보는 폭과 같다. A4 는 1000x1416), 세로는 RENDER_MAX_HEIGHT 에서 자른다.
-// 해상도(dpi)로 그리면 용지 크기를 크게 적은 PDF 가 메모리를 GB 단위로 쓴다
-const RENDER_WIDTH = 1000;
+const RENDER_DPI = 110; // A4 ≈ 900x1300px — OCR 에 충분하고 빠름
+// 그리는 영역의 상한(px). 용지 크기를 크게 적은 PDF 는 110dpi 로 다 그리면 메모리를 GB 단위로 쓴다.
+// 110dpi 에서 가로 약 55인치(A0 가로까지), 세로 약 109인치 — 이보다 큰 페이지는 왼쪽 위만 그리고 truncated 로 표시한다
+const RENDER_MAX_WIDTH = 6000;
 const RENDER_MAX_HEIGHT = 12000;
 const TIMEOUT_MS = 20000;
 
@@ -47,7 +48,7 @@ async function renderPdf(buffer) {
       run('pdfinfo', ['-url', file]).then((r) => r.stdout).catch(() => ''),
     ]);
 
-    await run('pdftoppm', ['-png', '-scale-to-x', String(RENDER_WIDTH), '-scale-to-y', '-1', '-W', String(RENDER_WIDTH), '-H', String(RENDER_MAX_HEIGHT), '-l', last, '-q', file, path.join(dir, 'p')]);
+    await run('pdftoppm', ['-png', '-r', String(RENDER_DPI), '-W', String(RENDER_MAX_WIDTH + 1), '-H', String(RENDER_MAX_HEIGHT + 1), '-l', last, '-q', file, path.join(dir, 'p')]);
     const names = (await fs.promises.readdir(dir)).filter((n) => n.endsWith('.png')).sort();
     if (names.length === 0) return null;
 
@@ -67,7 +68,8 @@ async function renderPdf(buffer) {
       return {
         image,
         text: `${pageTexts[page - 1] || ''}\n${(pageUrls[page] || []).join('\n')}`,
-        truncated: image.readUInt32BE(20) >= RENDER_MAX_HEIGHT, // PNG 헤더의 높이 — 잘렸으면 아래쪽을 못 본 것
+        // PNG 헤더의 가로·세로 — 상한보다 1px 크게 그리게 했으니, 상한을 넘으면 잘린 것이다
+        truncated: image.readUInt32BE(16) > RENDER_MAX_WIDTH || image.readUInt32BE(20) > RENDER_MAX_HEIGHT,
       };
     }));
   } catch (e) {
