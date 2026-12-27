@@ -18,7 +18,10 @@ const logger = require('../utils/logger');
 const execFileP = promisify(execFile);
 
 const MAX_PAGES = 3; // 앞 페이지만 (스캠 유도 문구는 거의 첫 장)
-const RENDER_DPI = 110; // A4 ≈ 900x1300px — OCR 에 충분하고 빠름
+// 가로를 이 크기에 맞춰 그리고(OCR 이 보는 폭과 같다. A4 는 1000x1416), 세로는 RENDER_MAX_HEIGHT 에서 자른다.
+// 해상도(dpi)로 그리면 용지 크기를 크게 적은 PDF 가 메모리를 GB 단위로 쓴다
+const RENDER_WIDTH = 1000;
+const RENDER_MAX_HEIGHT = 12000;
 const TIMEOUT_MS = 20000;
 
 function isPdfAttachment(att) {
@@ -29,7 +32,7 @@ function isPdfAttachment(att) {
  * 텍스트·링크는 페이지별로 나눈다 — 문서 전체 텍스트를 모든 페이지에 붙이면 정상 표지가
  * 뒤 페이지의 스캠 문구로 삭제 판정을 받고 그 표지 해시가 블록리스트에 학습된다.
  * @param {Buffer} buffer PDF 원본
- * @returns {Promise<Array<{image: Buffer, text: string}>|null>} 페이지별 PNG + 그 페이지 텍스트/링크. 실패 시 null
+ * @returns {Promise<Array<{image: Buffer, text: string, truncated: boolean}>|null>} 페이지별 PNG + 그 페이지 텍스트/링크. 실패 시 null
  */
 async function renderPdf(buffer) {
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ahpdf-'));
@@ -44,7 +47,7 @@ async function renderPdf(buffer) {
       run('pdfinfo', ['-url', file]).then((r) => r.stdout).catch(() => ''),
     ]);
 
-    await run('pdftoppm', ['-png', '-r', String(RENDER_DPI), '-l', last, '-q', file, path.join(dir, 'p')]);
+    await run('pdftoppm', ['-png', '-scale-to-x', String(RENDER_WIDTH), '-scale-to-y', '-1', '-W', String(RENDER_WIDTH), '-H', String(RENDER_MAX_HEIGHT), '-l', last, '-q', file, path.join(dir, 'p')]);
     const names = (await fs.promises.readdir(dir)).filter((n) => n.endsWith('.png')).sort();
     if (names.length === 0) return null;
 
@@ -60,9 +63,11 @@ async function renderPdf(buffer) {
     // await 필수 — finally 의 임시 디렉터리 삭제가 파일 읽기보다 먼저 돌지 않게
     return await Promise.all(names.map(async (n) => {
       const page = Number(/-(\d+)\.png$/.exec(n)[1]); // pdftoppm 출력: p-1.png / p-01.png
+      const image = await fs.promises.readFile(path.join(dir, n));
       return {
-        image: await fs.promises.readFile(path.join(dir, n)),
+        image,
         text: `${pageTexts[page - 1] || ''}\n${(pageUrls[page] || []).join('\n')}`,
+        truncated: image.readUInt32BE(20) >= RENDER_MAX_HEIGHT, // PNG 헤더의 높이 — 잘렸으면 아래쪽을 못 본 것
       };
     }));
   } catch (e) {

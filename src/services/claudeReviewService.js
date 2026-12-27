@@ -18,8 +18,7 @@
  * 출력은 JSON 스키마로 강제한다. 이유(reason)는 기존 로그 형식이 쓰는 초대 가드 판정에서만 받는다.
  */
 const Anthropic = require('@anthropic-ai/sdk');
-const Jimp = require('jimp');
-const { isJimpReadable } = require('../utils/imageFormat');
+const safeImage = require('../utils/safeImage');
 const config = require('../config');
 const logger = require('../utils/logger');
 const { PROMPT, SERVER_PROMPT, LINK_MESSAGE_PROMPT } = require('../constants/aiPrompts');
@@ -73,14 +72,11 @@ function getClient() {
 /** 지원 포맷(jpeg/png/gif/webp)을 보장하려고 항상 JPEG로 재인코딩. 실패 시 null */
 async function toJpeg(buffer) {
   try {
-    if (!isJimpReadable(buffer)) return null;
-    const img = await Jimp.read(buffer);
-    const { width, height } = img.bitmap;
-    if (Math.max(width, height) > MAX_SIDE) {
-      if (width >= height) img.resize(MAX_SIDE, Jimp.AUTO);
-      else img.resize(Jimp.AUTO, MAX_SIDE);
-    }
-    return await img.quality(90).getBufferAsync(Jimp.MIME_JPEG);
+    return await (await safeImage.toSharp(buffer))
+      .resize({ width: MAX_SIDE, height: MAX_SIDE, fit: 'inside', withoutEnlargement: true })
+      .flatten({ background: '#000000' }) // 투명 배경은 검정으로 (디스코드 다크 테마에서 보이는 모습에 가깝다)
+      .jpeg({ quality: 90 })
+      .toBuffer();
   } catch {
     return null;
   }
@@ -265,6 +261,6 @@ async function summarizeChat(system, user) {
 }
 
 module.exports = {
-  isAvailable,
+  isAvailable, toJpeg,
   analyzeImage, analyzeText, analyzeAdImage, analyzeDiscordServer, analyzeLinkMessage, judgeChat, summarizeChat,
 };

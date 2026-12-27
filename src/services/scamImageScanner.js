@@ -15,13 +15,11 @@
  */
 const { createWorker } = require('tesseract.js');
 const Jimp = require('jimp');
-const { isJimpReadable } = require('../utils/imageFormat');
 const sharp = require('sharp');
-const heicDecode = require('heic-decode');
-const jsQR = require('jsqr');
 
 const config = require('../config');
 const logger = require('../utils/logger');
+const safeImage = require('../utils/safeImage');
 const patterns = require('../constants/cryptoScamPatterns');
 const linkScanner = require('./linkScanner');
 const scamHashStore = require('./scamHashStore');
@@ -31,6 +29,10 @@ const { t, DEFAULT_LANG } = require('./i18n');
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024; // 20MB 초과는 스킵
 const OCR_MAX_WIDTH = 1000; // OCR/QR 전 리사이즈 (속도/일관성)
+// 세로로 긴 이미지는 이 높이로 잘라 위에서부터 OCR 한다 (줄이면 글자가 뭉개진다). 경계에 걸친 줄은 겹친 부분에서 읽는다
+const OCR_TILE_HEIGHT = 3000;
+const OCR_TILE_OVERLAP = 300;
+const OCR_TIMEOUT_MS = 60000; // 이미지 한 장의 OCR 시간 상한 (글자가 빽빽한 1000x3000 한 조각이 40초쯤)
 const SUSPICIOUS_THRESHOLD = 45; // 이 이상이면 "의심"(관리자 알림 대상)
 
 // 신호별 가중치 (각 종류는 한 번만 가산)
@@ -58,6 +60,66 @@ function getWorker() {
     });
   }
   return workerPromise;
+}
+
+// OCR 은 한 조각씩 — 제한 시간을 대기 시간이 아니라 처리 시간에만 적용하려고 직접 줄을 세운다
+let ocrLane = Promise.resolve();
+const OCR_TIMED_OUT = Symbol('OCR 시간 초과');
+
+/** PNG 한 장을 OCR → { text, elapsed }. timeoutMs 를 넘기면 워커를 버리고(다음 호출 때 새로 만든다) null */
+function recognize(png, timeoutMs) {
+  const result = ocrLane.then(async () => {
+    const started = Date.now();
+    const worker = await getWorker();
+    const job = worker.recognize(png);
+    job.catch(() => {}); // 워커를 버린 뒤 늦게 오는 실패는 무시
+    let timer;
+    const timeout = new Promise((resolve) => { timer = setTimeout(resolve, timeoutMs, OCR_TIMED_OUT); });
+    try {
+      const done = await Promise.race([job, timeout]);
+      if (done !== OCR_TIMED_OUT) return { text: (done.data && done.data.text) || '', elapsed: Date.now() - started };
+      workerPromise = null;
+      worker.terminate().catch(() => {});
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+  ocrLane = result.catch(() => {});
+  return result;
+}
+
+/** 높이 height 를 위에서부터 OCR_TILE_HEIGHT 씩(겹쳐서) 나눈 조각들 */
+function* tiles(height) {
+  for (let top = 0; ; top += OCR_TILE_HEIGHT - OCR_TILE_OVERLAP) {
+    const tileHeight = Math.min(OCR_TILE_HEIGHT, height - top);
+    yield { top, height: tileHeight };
+    if (top + tileHeight >= height) return;
+  }
+}
+
+/** raw 비트맵을 조각내 OCR → { text, complete }. OCR_TIMEOUT_MS 안에 읽은 데까지만 돌려준다 */
+async function ocrBitmap(data, raw) {
+  const texts = [];
+  let budget = OCR_TIMEOUT_MS;
+  for (const { top, height } of tiles(raw.height)) {
+    let read = null;
+    try {
+      const png = await sharp(data, { raw }).extract({ left: 0, top, width: raw.width, height }).png().toBuffer();
+      if (budget > 0) read = await recognize(png, budget);
+    } catch (e) {
+      // OCR 자체가 안 되는 상황(워커 생성 실패 등)은 이전처럼 로그만 남긴다 — 모든 이미지가 의심으로 올라가지 않게
+      logger.warn('OCR 실패', { error: e.message });
+      return { text: texts.join('\n'), complete: true };
+    }
+    if (!read) {
+      logger.warn('OCR 시간 초과 — 읽은 데까지만 사용', { width: raw.width, height: raw.height, top });
+      return { text: texts.join('\n'), complete: false };
+    }
+    texts.push(read.text);
+    budget -= read.elapsed;
+  }
+  return { text: texts.join('\n'), complete: true };
 }
 
 function escapeRegExp(s) {
@@ -170,10 +232,11 @@ function evaluateUrls(rawText, qrUrl, lang) {
 // contentType 이 비었거나 image/* 가 아니어도 확장자가 이미지면 스캔 대상 (heic/jfif 등)
 const IMAGE_EXTS = new Set([
   'jpg', 'jpeg', 'jfif', 'pjpeg', 'pjp', 'png', 'apng', 'gif', 'webp', 'avif',
-  'heic', 'heif', 'bmp', 'tif', 'tiff', 'svg',
+  'heic', 'heif', 'bmp', 'tif', 'tiff',
 ]);
 
 function isImageAttachment(att) {
+  if (att.contentType && att.contentType.startsWith('image/svg')) return false; // 렌더링하지 않는다
   if (att.contentType && att.contentType.startsWith('image/')) return true;
   if (pdfRenderer.isPdfAttachment(att)) return true; // 페이지를 PNG로 렌더링해 이미지처럼 스캔
   const m = /\.([a-z0-9]+)$/i.exec(att.name || '');
@@ -181,47 +244,44 @@ function isImageAttachment(att) {
 }
 
 /**
- * Jimp 0.x 가 못 읽는 포맷을 PNG 로 변환. sharp: webp/avif/svg/tiff 등,
- * heic-decode: 아이폰 HEIC(prebuilt sharp 는 HEVC 미지원). 움직이는 이미지는 첫 프레임. 실패 시 null
- */
-async function convertToPng(buffer) {
-  try {
-    return await sharp(buffer).png().toBuffer();
-  } catch { /* 다음 디코더 */ }
-  try {
-    const { width, height, data } = await heicDecode({ buffer });
-    return await sharp(Buffer.from(data), { raw: { width, height, channels: 4 } }).png().toBuffer();
-  } catch {
-    return null;
-  }
-}
-
-/**
  * 움직이는 이미지(gif/webp 등)는 디코더가 첫 프레임만 읽는다 → 스캠 문구가 뒤 프레임에만
  * 있으면 놓친다. 처음·중간·마지막 프레임을 세로로 이어붙인 PNG 한 장으로 바꿔 OCR 1회로 본다.
- * 정지 이미지이거나 실패하면 원본 그대로.
+ * 정지 이미지이거나 실패하면 원본 그대로. → { buffer, truncated(뒤쪽 프레임을 보지 못했다) }
  */
-async function stackFrames(buffer) {
-  try {
-    const { pages } = await sharp(buffer).metadata();
-    if (!pages || pages < 2) return buffer;
-    const picks = [...new Set([0, Math.floor((pages - 1) / 2), pages - 1])];
-    const frames = await Promise.all(picks.map(async (page) => {
-      const { data, info } = await sharp(buffer, { page }).png().toBuffer({ resolveWithObject: true });
-      return { data, info };
-    }));
-    const width = Math.max(...frames.map((f) => f.info.width));
-    let top = 0;
-    const layers = frames.map((f) => {
-      const layer = { input: f.data, top, left: 0 };
-      top += f.info.height;
-      return layer;
-    });
-    return await sharp({ create: { width, height: top, channels: 4, background: '#ffffff' } })
-      .composite(layers).png().toBuffer();
-  } catch {
-    return buffer;
-  }
+function stackFrames(buffer) {
+  return safeImage.oneAtATime(async () => {
+    let animated = false;
+    try {
+      const meta = await safeImage.openImage(buffer).metadata();
+      const { pages, width: frameWidth, height: frameHeight } = meta;
+      // HEIC 는 사진 한 장에도 이미지가 여러 개 들어 있다 (움직이는 이미지가 아니다). 너무 큰 프레임은 decodePixels 가 거른다
+      const tooLarge = frameWidth * frameHeight > safeImage.maxInputPixels(meta);
+      if (!pages || pages < 2 || safeImage.isHevc(meta) || tooLarge) return { buffer, truncated: false };
+      animated = true;
+      const last = Math.min(pages, Math.floor(safeImage.MAX_ANIMATION_PIXELS / (frameWidth * frameHeight))) - 1;
+      // 프레임을 줄여서 가로가 OCR 해상도 아래로 내려가면 글자가 뭉개진다 → 다 못 본 것으로 친다
+      const frameScale = Math.min(1, Math.sqrt(safeImage.MAX_PIXELS / 3 / (frameWidth * frameHeight)));
+      const blurred = frameWidth * frameScale < Math.min(frameWidth, OCR_MAX_WIDTH) * 0.9;
+      const frames = [];
+      for (const page of new Set([0, Math.floor(last / 2), last])) {
+        const frame = safeImage.openImage(buffer, { page });
+        frames.push(await safeImage.shrinkTo(frame, frameWidth, frameHeight, safeImage.MAX_PIXELS / 3)
+          .png().toBuffer({ resolveWithObject: true }));
+      }
+      const width = Math.max(...frames.map((f) => f.info.width));
+      let top = 0;
+      const layers = frames.map((f) => {
+        const layer = { input: f.data, top, left: 0 };
+        top += f.info.height;
+        return layer;
+      });
+      const stacked = await sharp({ create: { width, height: top, channels: 4, background: '#ffffff' } })
+        .composite(layers).png().toBuffer();
+      return { buffer: stacked, truncated: last < pages - 1 || blurred };
+    } catch {
+      return { buffer, truncated: animated };
+    }
+  });
 }
 
 /** fetch 로 첨부 다운로드 (크기 제한). 실패 시 null */
@@ -241,30 +301,26 @@ async function downloadAttachment(url) {
 }
 
 /**
- * 움직이는 이미지는 프레임을 이어붙이고, Jimp 0.x 가 못 읽는 포맷(webp/avif/heic/svg 등)은
- * PNG 로 변환해 디코드한다. 실패 시 null. → { image, buffer(실제로 디코드한 버퍼) }
+ * 움직이는 이미지는 프레임을 이어붙여 디코드한다.
+ * → { image, buffer(실제로 디코드한 버퍼), incomplete(일부만 봤다) } | { incomplete: true }(상한에 걸려 못 읽음) | null(이미지 아님)
  */
 async function decodeImage(buffer) {
-  buffer = await stackFrames(buffer);
+  const stacked = await stackFrames(buffer);
   try {
-    if (!isJimpReadable(buffer)) throw new Error('변환 필요');
-    return { image: await Jimp.read(buffer), buffer };
-  } catch {
-    try {
-      const png = await convertToPng(buffer);
-      if (!png) throw new Error('지원하지 않는 이미지 형식');
-      return { image: await Jimp.read(png), buffer: png };
-    } catch (e) {
-      logger.warn('이미지 디코드 실패(스캠 스캔 스킵)', { error: e.message });
-      return null;
-    }
+    const { data, width, height, sourceWidth } = await safeImage.decodePixels(stacked.buffer);
+    // 세로로 아주 긴 이미지는 줄이면 가로가 OCR 해상도 아래로 내려가 글자가 뭉개진다 → 다 못 본 것으로 친다
+    const blurred = width < Math.min(sourceWidth, OCR_MAX_WIDTH) * 0.9;
+    return { image: new Jimp({ data, width, height }), buffer: stacked.buffer, incomplete: stacked.truncated || blurred };
+  } catch (e) {
+    logger.warn('이미지 디코드 실패(스캠 스캔 스킵)', { error: e.message });
+    return e instanceof safeImage.ImageLimitError ? { incomplete: true } : null;
   }
 }
 
 /** scanImage 와 같은 방식으로 256bit dHash 만 계산 (OCR/AI 없음). 실패 시 null */
 async function hashImage(buffer) {
   const decoded = await decodeImage(buffer);
-  if (!decoded) return null;
+  if (!decoded || !decoded.image) return null;
   try {
     return computeDHash(decoded.image);
   } catch {
@@ -276,7 +332,7 @@ async function hashImage(buffer) {
  * 이미지 한 장 스캔
  * @returns {Promise<object>} { autoDelete, suspicious, dangerPercent, confidence, reason, signals, phash, ocrText, qrUrl, source }
  */
-async function scanImage(buffer, mimeType, messageText, lang = DEFAULT_LANG) {
+async function scanImage(buffer, mimeType, messageText, lang = DEFAULT_LANG, truncated = false) {
   const base = {
     autoDelete: false,
     suspicious: false,
@@ -292,8 +348,17 @@ async function scanImage(buffer, mimeType, messageText, lang = DEFAULT_LANG) {
 
   const decoded = await decodeImage(buffer);
   if (!decoded) return base; // 디코드 불가(실제 이미지 아님 등) → 스캠 아님으로 통과
+  // 상한 때문에 다 보지 못한 이미지는 조용히 통과시키지 않고 관리자 알림(의심)으로 올린다
+  const incompleteReason = t(lang, 'reason.incomplete');
+  if (!decoded.image) {
+    return {
+      ...base, suspicious: true, dangerPercent: SUSPICIOUS_THRESHOLD, confidence: SUSPICIOUS_THRESHOLD / 100,
+      reason: incompleteReason, signals: ['incomplete'],
+    };
+  }
+  let incomplete = decoded.incomplete || truncated;
   const { image } = decoded;
-  buffer = decoded.buffer; // 변환된 PNG는 VLM에도 그대로 쓴다
+  buffer = decoded.buffer; // 이어붙인 프레임은 VLM에도 그대로 쓴다
 
   // 1) 이미지 해시 — 알려진 스캠과 일치하면 즉시 차단
   let imgHash = null;
@@ -323,22 +388,17 @@ async function scanImage(buffer, mimeType, messageText, lang = DEFAULT_LANG) {
   // 2) QR 해독
   let qrUrl = null;
   try {
-    const { data, width, height } = work.bitmap;
-    const code = jsQR(new Uint8ClampedArray(data.buffer, data.byteOffset, data.length), width, height);
-    if (code && code.data) qrUrl = code.data.trim();
-  } catch { /* QR 없음/실패 무시 */ }
+    const code = await safeImage.readQr(work.bitmap);
+    if (code) qrUrl = code.trim();
+  } catch (e) {
+    if (e instanceof safeImage.ImageLimitError) incomplete = true;
+  }
   base.qrUrl = qrUrl;
 
   // 3) OCR
-  let ocrText = '';
-  try {
-    const png = await work.getBufferAsync(Jimp.MIME_PNG);
-    const worker = await getWorker();
-    const { data } = await worker.recognize(png);
-    ocrText = (data && data.text) ? data.text : '';
-  } catch (e) {
-    logger.warn('OCR 실패', { error: e.message });
-  }
+  const read = await ocrBitmap(work.bitmap.data, { width: work.bitmap.width, height: work.bitmap.height, channels: 4 });
+  const ocrText = read.text;
+  if (!read.complete) incomplete = true;
   base.ocrText = ocrText;
 
   // 4) 패턴 점수
@@ -465,6 +525,13 @@ async function scanImage(buffer, mimeType, messageText, lang = DEFAULT_LANG) {
     scamHashStore.addScamHash(imgHash);
   }
 
+  if (incomplete && !autoDelete) {
+    suspicious = true;
+    score = Math.max(score, SUSPICIOUS_THRESHOLD);
+    reasons.push(incompleteReason);
+    signals.push('incomplete');
+  }
+
   return {
     ...base,
     autoDelete,
@@ -509,11 +576,12 @@ async function scanMessageImages(imageAttachments, messageText, prefetched, lang
         name: `${att.name}_p${i + 1}.png`,
         mime: 'image/png',
         text: `${messageText || ''}\n${page.text}`,
+        truncated: page.truncated,
       }));
     }
 
     for (const target of targets) {
-      const result = await scanImage(target.buffer, target.mime, target.text, lang);
+      const result = await scanImage(target.buffer, target.mime, target.text, lang, target.truncated);
       result.attachmentName = target.name;
       result.attachmentUrl = att.url;
       result.buffer = target.buffer;
@@ -538,15 +606,13 @@ async function scanMessageImages(imageAttachments, messageText, prefetched, lang
  */
 async function ocrEnhanced(buffer) {
   try {
-    const png = await sharp(buffer)
+    const { data, info } = await (await safeImage.toSharp(buffer))
       .resize({ width: OCR_MAX_WIDTH, withoutEnlargement: true })
       .greyscale()
       .normalise()
-      .png()
-      .toBuffer();
-    const worker = await getWorker();
-    const { data } = await worker.recognize(png);
-    return (data && data.text) ? data.text : '';
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    return (await ocrBitmap(data, { width: info.width, height: info.height, channels: info.channels })).text;
   } catch (e) {
     logger.warn('보정 OCR 실패', { error: e.message });
     return '';
