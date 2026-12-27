@@ -19,6 +19,7 @@
  */
 const Anthropic = require('@anthropic-ai/sdk');
 const Jimp = require('jimp');
+const { isJimpReadable } = require('../utils/imageFormat');
 const config = require('../config');
 const logger = require('../utils/logger');
 const { PROMPT, SERVER_PROMPT, LINK_MESSAGE_PROMPT } = require('../constants/aiPrompts');
@@ -72,6 +73,7 @@ function getClient() {
 /** 지원 포맷(jpeg/png/gif/webp)을 보장하려고 항상 JPEG로 재인코딩. 실패 시 null */
 async function toJpeg(buffer) {
   try {
+    if (!isJimpReadable(buffer)) return null;
     const img = await Jimp.read(buffer);
     const { width, height } = img.bitmap;
     if (Math.max(width, height) > MAX_SIDE) {
